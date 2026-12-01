@@ -351,6 +351,17 @@ class IndentService extends BaseService {
     return this.post<IndentData>(`${this.basePath}/${id}/accounts/actual-cost`, data);
   }
 
+  async adminEditIndent(
+    id: string,
+    data: UpdateIndentPayload & { editReason?: string },
+  ): Promise<IndentData> {
+    return this.patch<IndentData>(`${this.basePath}/${id}/admin-edit`, data);
+  }
+
+  async adminEditCostSheet(id: string, data: Record<string, unknown>): Promise<IndentData> {
+    return this.patch<IndentData>(`${this.basePath}/${id}/cost-sheet/admin-edit`, data);
+  }
+
   async updateMaterialCost(id: string, data: Record<string, unknown>): Promise<IndentData> {
     return this.patch<IndentData>(`${this.basePath}/${id}/accounts/material-cost`, data);
   }

@@ -56,4 +56,11 @@ export const AUDIT_EVENT_DEFINITIONS: Record<AuditEventType, AuditEventDefinitio
     moduleName: 'SYSTEM',
     description: 'Business transaction records and history archived.',
   },
+
+  [AuditEventType.ADMIN_OVERRIDE_EDIT]: {
+    eventType: AuditEventType.ADMIN_OVERRIDE_EDIT,
+    actionCode: 'ADMIN_OVERRIDE_EDIT',
+    moduleName: 'BUSINESS_TRANSACTION',
+    description: 'Administrator edited indent or cost sheet data.',
+  },
 };

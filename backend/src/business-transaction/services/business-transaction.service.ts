@@ -20,6 +20,7 @@ import {
   CreateBusinessTransactionDto,
   UpdateBusinessTransactionDto,
 } from '../dto/create-business-transaction.dto';
+import { AdminEditCostSheetDto } from '../dto/admin-edit.dto';
 import { StoresIssueDto } from '../dto/stores-issue.dto';
 import { ProductionUpdateDto } from '../dto/production-update.dto';
 import { validateFileSignature } from '../../common/utils/file-validator.util';
@@ -1749,6 +1750,813 @@ export class BusinessTransactionService {
 
     this.invalidateMetadataCache();
     return { id, success: true };
+  }
+
+  /**
+   * ADMIN OVERRIDE: Edit Indent & Cost Sheet at any workflow stage without altering state,
+   * preserving existing issued quantities and actuals, and recording a full AuditLog diff.
+   */
+  public async adminEditTransaction(
+    id: string,
+    dto: UpdateBusinessTransactionDto & { editReason?: string },
+    userId: string,
+  ): Promise<any> {
+    const existing = await this.getTransactionContext(id);
+    const existingCostSheet = await this.prisma.costSheet.findFirst({
+      where: { indentId: id },
+      include: {
+        costItems: true,
+        processCosts: true,
+      },
+    });
+    const existingBroughtMaterials = await this.prisma.indentBroughtMaterial.findMany({
+      where: { indentId: id },
+    });
+
+    const oldSnapshot = {
+      currentState: existing.currentState,
+      productName: (existing as any).product?.productName || null,
+      customerName: existing.customerName,
+      layoutNumber: existing.layoutNumber,
+      priority: existing.priority,
+      requiredDate: existing.requiredDate,
+      purpose: existing.purpose,
+      remarks: existing.remarks,
+      itemsCount: (existing.items || []).length,
+      items: (existing.items || []).map((i: any) => ({
+        id: i.id,
+        materialId: i.materialId,
+        quantity: Number(i.quantity),
+        unitId: i.unitId,
+        shape: i.shape,
+      })),
+      predictedTotal: existingCostSheet ? Number(existingCostSheet.predictedTotal) : 0,
+      actualTotal: existingCostSheet ? Number(existingCostSheet.actualTotal) : 0,
+    };
+
+    const isUUID = (s: string) =>
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s || '');
+
+    await this.prisma.$transaction(
+      async (tx) => {
+        let updatedProductId = existing.productId;
+        if (dto.indent?.productName && dto.indent.productName.trim()) {
+          const targetProductName = dto.indent.productName.trim();
+          const currentProductName = ((existing as any).product?.productName || '').trim();
+          if (targetProductName.toLowerCase() !== currentProductName.toLowerCase()) {
+            const product =
+              (await tx.product.findFirst({
+                where: { productName: targetProductName, isDeleted: false },
+              })) ??
+              (await tx.product.create({
+                data: {
+                  productName: targetProductName,
+                  productCode: await this.documentNumberService.generateProductNumber(tx),
+                  createdBy: userId,
+                },
+              }));
+            updatedProductId = product.id;
+          }
+        }
+
+        await tx.indent.update({
+          where: { id },
+          data: {
+            productId: updatedProductId,
+            priority: dto.indent?.priority || existing.priority,
+            customerName:
+              dto.indent?.customerName !== undefined
+                ? dto.indent.customerName
+                : existing.customerName,
+            layoutNumber:
+              dto.indent?.layoutNumber !== undefined
+                ? dto.indent.layoutNumber
+                : existing.layoutNumber,
+            requiredDate: dto.indent?.requiredDate
+              ? new Date(dto.indent.requiredDate)
+              : existing.requiredDate,
+            purpose: dto.indent?.purpose !== undefined ? dto.indent.purpose : existing.purpose,
+            remarks: dto.indent?.remarks !== undefined ? dto.indent.remarks : existing.remarks,
+            updatedBy: userId,
+          },
+        });
+
+        const newItems = dto.indent?.items || [];
+        const allProcsInDto: any[] = [];
+        newItems.forEach((item) => {
+          (item.processes || []).forEach((p) => allProcsInDto.push(p));
+        });
+        (dto.costSheet?.processCosts || []).forEach((p) => allProcsInDto.push(p));
+
+        const [materialMap, processMap] = await Promise.all([
+          this.resolveMaterialsBatch(tx, newItems, userId),
+          this.resolveProcessesBatch(tx, allProcsInDto, userId),
+        ]);
+
+        let currentItemIds: string[] = (existing.items as any[]).map((i) => i.id);
+
+        if (dto.indent?.items) {
+          const existingItems = existing.items as any[];
+          const overlapCount = Math.min(existingItems.length, newItems.length);
+          const overlapItemIds: string[] = [];
+
+          const itemUpdatePromises: Promise<any>[] = [];
+          for (let i = 0; i < overlapCount; i++) {
+            const item = newItems[i];
+            const existingItem = existingItems[i];
+            const material = materialMap.get((item.materialName || '').trim().toLowerCase());
+            const unitWeightKg = calculateMaterialWeight({
+              shape: item.shape || '',
+              densityKgPerDm3: Number(material?.densityKgPerDm3 || 7.85),
+              diameterMm: item.diameterMm,
+              lengthMm: item.lengthMm,
+              widthMm: item.widthMm,
+              heightMm: item.heightMm,
+            });
+            const totalWeightKg = safeMultiply(unitWeightKg, item.quantity);
+            overlapItemIds.push(existingItem.id);
+
+            itemUpdatePromises.push(
+              tx.indentItem.update({
+                where: { id: existingItem.id },
+                data: {
+                  materialId: material.id,
+                  quantity: roundTo4Decimals(item.quantity),
+                  unitId: item.unitId,
+                  shape: item.shape || null,
+                  diameterMm: item.diameterMm || null,
+                  lengthMm: item.lengthMm || null,
+                  widthMm: item.widthMm || null,
+                  heightMm: item.heightMm || null,
+                  unitWeightKg,
+                  totalWeightKg,
+                  remarks: item.remarks || null,
+                  updatedBy: userId,
+                },
+              }),
+            );
+          }
+          if (itemUpdatePromises.length > 0) {
+            await Promise.all(itemUpdatePromises);
+          }
+
+          const createdItemIds: string[] = [];
+          if (newItems.length > existingItems.length) {
+            const newItemsData = [];
+            for (let i = overlapCount; i < newItems.length; i++) {
+              const item = newItems[i];
+              const material = materialMap.get((item.materialName || '').trim().toLowerCase());
+              const unitWeightKg = calculateMaterialWeight({
+                shape: item.shape || '',
+                densityKgPerDm3: Number(material?.densityKgPerDm3 || 7.85),
+                diameterMm: item.diameterMm,
+                lengthMm: item.lengthMm,
+                widthMm: item.widthMm,
+                heightMm: item.heightMm,
+              });
+              const totalWeightKg = safeMultiply(unitWeightKg, item.quantity);
+
+              newItemsData.push({
+                indentId: id,
+                materialId: material.id,
+                quantity: roundTo4Decimals(item.quantity),
+                unitId: item.unitId,
+                shape: item.shape || null,
+                diameterMm: item.diameterMm || null,
+                lengthMm: item.lengthMm || null,
+                widthMm: item.widthMm || null,
+                heightMm: item.heightMm || null,
+                unitWeightKg,
+                totalWeightKg,
+                remarks: item.remarks || null,
+                status: existing.status,
+                createdBy: userId,
+              });
+            }
+
+            const createdRecords = await tx.indentItem.createManyAndReturn({
+              data: newItemsData,
+              select: { id: true },
+            });
+            createdRecords.forEach((ci: any) => createdItemIds.push(ci.id));
+          }
+
+          if (existingItems.length > newItems.length) {
+            const excessItems = existingItems.slice(overlapCount);
+            const excessIds = excessItems.map((i: any) => i.id);
+            await tx.indentProcess.deleteMany({ where: { indentItemId: { in: excessIds } } });
+            await tx.indentItem.deleteMany({ where: { id: { in: excessIds } } });
+          }
+
+          currentItemIds = [...overlapItemIds, ...createdItemIds];
+
+          const allProcessesData: any[] = [];
+          newItems.forEach((item, itemIdx) => {
+            const itemId = currentItemIds[itemIdx];
+            const seenProcessIds = new Set<string>();
+            (item.processes || []).forEach((proc, pIdx) => {
+              const rawId = (proc.processId || '').trim();
+              const rawName = (proc.processName || (!isUUID(rawId) ? rawId : '')).trim();
+              const resolvedId = processMap.get((rawName || rawId).toLowerCase()) || rawId;
+
+              if (resolvedId && !seenProcessIds.has(resolvedId)) {
+                seenProcessIds.add(resolvedId);
+                allProcessesData.push({
+                  indentItemId: itemId,
+                  processId: resolvedId,
+                  sequence: pIdx + 1,
+                  estimatedHours: proc.estimatedHours ?? 0,
+                });
+              }
+            });
+          });
+
+          await tx.indentProcess.deleteMany({
+            where: { indentItemId: { in: currentItemIds } },
+          });
+          if (allProcessesData.length > 0) {
+            await tx.indentProcess.createMany({ data: allProcessesData });
+          }
+        }
+
+        // Differential update for broughtMaterials (preserves actualAmount on overlapping rows)
+        if (dto.indent?.broughtMaterials !== undefined) {
+          const newBMs = dto.indent.broughtMaterials;
+          const overlapBM = Math.min(existingBroughtMaterials.length, newBMs.length);
+          const bmUpdates: Promise<any>[] = [];
+
+          for (let i = 0; i < overlapBM; i++) {
+            const bm = newBMs[i];
+            const existingBM = existingBroughtMaterials[i];
+            bmUpdates.push(
+              tx.indentBroughtMaterial.update({
+                where: { id: existingBM.id },
+                data: {
+                  name: bm.name,
+                  quantity: roundTo4Decimals(bm.quantity),
+                  specification: bm.specification || null,
+                  amount: bm.amount !== undefined && bm.amount !== null ? bm.amount : null,
+                  actualAmount:
+                    bm.actualAmount !== undefined && bm.actualAmount !== null
+                      ? bm.actualAmount
+                      : existingBM.actualAmount,
+                },
+              }),
+            );
+          }
+          if (bmUpdates.length > 0) await Promise.all(bmUpdates);
+
+          if (newBMs.length > existingBroughtMaterials.length) {
+            await tx.indentBroughtMaterial.createMany({
+              data: newBMs.slice(overlapBM).map((bm) => ({
+                indentId: id,
+                name: bm.name,
+                quantity: roundTo4Decimals(bm.quantity),
+                specification: bm.specification || null,
+                amount: bm.amount !== undefined && bm.amount !== null ? bm.amount : null,
+                actualAmount:
+                  bm.actualAmount !== undefined && bm.actualAmount !== null
+                    ? bm.actualAmount
+                    : null,
+              })),
+            });
+          }
+
+          if (existingBroughtMaterials.length > newBMs.length) {
+            const excessBMIds = existingBroughtMaterials.slice(overlapBM).map((bm: any) => bm.id);
+            await tx.indentBroughtMaterial.deleteMany({ where: { id: { in: excessBMIds } } });
+          }
+        }
+
+        // In-place differential update for CostSheet & CostItems (preserves actuals on existing rows)
+        if (dto.costSheet && existingCostSheet) {
+          if (dto.costSheet.costItems) {
+            const existingCostItems = existingCostSheet.costItems || [];
+            const newCostItems = dto.costSheet.costItems;
+            const overlapCI = Math.min(existingCostItems.length, newCostItems.length);
+            const ciUpdates: Promise<any>[] = [];
+
+            for (let i = 0; i < overlapCI; i++) {
+              const ci = newCostItems[i];
+              const existingCI = existingCostItems[i];
+              const mat =
+                materialMap.get((ci.materialName || '').trim().toLowerCase()) ||
+                materialMap.get((newItems[i]?.materialName || '').trim().toLowerCase());
+
+              ciUpdates.push(
+                tx.costItem.update({
+                  where: { id: existingCI.id },
+                  data: {
+                    materialId: mat?.id || existingCI.materialId,
+                    vendorId: ci.vendorId !== undefined ? ci.vendorId : existingCI.vendorId,
+                    predictedRate: roundTo4Decimals(ci.predictedRate),
+                    predictedQuantity: roundTo4Decimals(ci.predictedQuantity),
+                    predictedAmount: roundTo4Decimals(ci.predictedAmount ?? ci.predictedRate),
+                    remarks: ci.remarks !== undefined ? ci.remarks : existingCI.remarks,
+                  },
+                }),
+              );
+            }
+            if (ciUpdates.length > 0) await Promise.all(ciUpdates);
+
+            if (newCostItems.length > existingCostItems.length) {
+              const createdCIData = newCostItems.slice(overlapCI).map((ci, idx) => {
+                const mat =
+                  materialMap.get((ci.materialName || '').trim().toLowerCase()) ||
+                  materialMap.get((newItems[overlapCI + idx]?.materialName || '').trim().toLowerCase());
+                return {
+                  costSheetId: existingCostSheet.id,
+                  materialId: mat?.id || (existing.items as any[])?.[0]?.materialId,
+                  vendorId: ci.vendorId || null,
+                  predictedRate: roundTo4Decimals(ci.predictedRate),
+                  predictedQuantity: roundTo4Decimals(ci.predictedQuantity),
+                  predictedAmount: roundTo4Decimals(ci.predictedAmount ?? ci.predictedRate),
+                  remarks: ci.remarks || null,
+                };
+              });
+              await tx.costItem.createMany({ data: createdCIData });
+            }
+
+            if (existingCostItems.length > newCostItems.length) {
+              const excessCIIds = existingCostItems.slice(overlapCI).map((ci: any) => ci.id);
+              await tx.costItem.deleteMany({ where: { id: { in: excessCIIds } } });
+            }
+          }
+
+          // Update processCosts in-place by matching (indentItemId + processId) to preserve actualCost/actualHours
+          const existingPCs = existingCostSheet.processCosts || [];
+          const existingPCMap = new Map<string, any>();
+          existingPCs.forEach((pc: any) => {
+            existingPCMap.set(`${pc.indentItemId || ''}:${pc.processId}`, pc);
+          });
+
+          const desiredProcessCosts: any[] = [];
+          let flatProcIdx = 0;
+          newItems.forEach((item, itemIdx) => {
+            const itemId = currentItemIds[itemIdx];
+            const seenProcesses = new Set<string>();
+            (item.processes || []).forEach((proc, procIdx) => {
+              const rawId = (proc.processId || '').trim();
+              const rawName = (proc.processName || (!isUUID(rawId) ? rawId : '')).trim();
+              const resolvedId = processMap.get((rawName || rawId).toLowerCase()) || rawId;
+              const matchingCostDto = dto.costSheet?.processCosts?.[flatProcIdx];
+              flatProcIdx++;
+              const predictedCost =
+                (proc as any).predictedCost !== undefined
+                  ? (proc as any).predictedCost
+                  : (matchingCostDto?.predictedCost ?? 0);
+
+              if (resolvedId && !seenProcesses.has(resolvedId)) {
+                seenProcesses.add(resolvedId);
+                desiredProcessCosts.push({
+                  indentItemId: itemId,
+                  processId: resolvedId,
+                  sequence: procIdx + 1,
+                  predictedCost: roundTo4Decimals(predictedCost),
+                  estimatedHours: roundTo4Decimals(proc.estimatedHours ?? 0),
+                });
+              }
+            });
+          });
+
+          const pcUpdates: Promise<any>[] = [];
+          const pcCreates: any[] = [];
+          const keptPCIds = new Set<string>();
+
+          for (const dpc of desiredProcessCosts) {
+            const match = existingPCMap.get(`${dpc.indentItemId || ''}:${dpc.processId}`);
+            if (match) {
+              keptPCIds.add(match.id);
+              pcUpdates.push(
+                tx.processCost.update({
+                  where: { id: match.id },
+                  data: {
+                    sequence: dpc.sequence,
+                    predictedCost: dpc.predictedCost,
+                    estimatedHours: dpc.estimatedHours,
+                  },
+                }),
+              );
+            } else {
+              pcCreates.push({
+                costSheetId: existingCostSheet.id,
+                ...dpc,
+              });
+            }
+          }
+
+          if (pcUpdates.length > 0) await Promise.all(pcUpdates);
+          if (pcCreates.length > 0) await tx.processCost.createMany({ data: pcCreates });
+          const removedPCIds = existingPCs.filter((pc: any) => !keptPCIds.has(pc.id)).map((pc: any) => pc.id);
+          if (removedPCIds.length > 0) {
+            await tx.processCost.deleteMany({ where: { id: { in: removedPCIds } } });
+          }
+
+          const predictedTotal = roundTo4Decimals(dto.costSheet.predictedTotal);
+          const actualTotal = roundTo4Decimals(existingCostSheet.actualTotal || 0);
+          const varianceAmount = actualTotal > 0 ? safeSubtract(actualTotal, predictedTotal) : existingCostSheet.varianceAmount;
+          const variancePercentage =
+            actualTotal > 0
+              ? safeVariancePercentage(Number(varianceAmount || 0), predictedTotal)
+              : existingCostSheet.variancePercentage;
+
+          await tx.costSheet.update({
+            where: { id: existingCostSheet.id },
+            data: {
+              predictedTotal,
+              designCost:
+                dto.costSheet.designCost !== undefined
+                  ? roundTo4Decimals(dto.costSheet.designCost)
+                  : existingCostSheet.designCost,
+              overheadCost:
+                dto.costSheet.overheadCost !== undefined
+                  ? roundTo4Decimals(dto.costSheet.overheadCost)
+                  : existingCostSheet.overheadCost,
+              contingencyCost:
+                dto.costSheet.contingencyCost !== undefined
+                  ? roundTo4Decimals(dto.costSheet.contingencyCost)
+                  : existingCostSheet.contingencyCost,
+              varianceAmount,
+              variancePercentage,
+              updatedBy: userId,
+            },
+          });
+        }
+      },
+      { maxWait: 10000, timeout: 60000 },
+    );
+
+    const updated = await this.getTransactionContext(id);
+    const updatedCostSheet = await this.prisma.costSheet.findFirst({ where: { indentId: id } });
+    const newSnapshot = {
+      currentState: updated.currentState,
+      productName: (updated as any).product?.productName || null,
+      customerName: updated.customerName,
+      layoutNumber: updated.layoutNumber,
+      priority: updated.priority,
+      requiredDate: updated.requiredDate,
+      purpose: updated.purpose,
+      remarks: updated.remarks,
+      itemsCount: (updated.items || []).length,
+      items: (updated.items || []).map((i: any) => ({
+        id: i.id,
+        materialId: i.materialId,
+        quantity: Number(i.quantity),
+        unitId: i.unitId,
+        shape: i.shape,
+      })),
+      predictedTotal: updatedCostSheet ? Number(updatedCostSheet.predictedTotal) : 0,
+      actualTotal: updatedCostSheet ? Number(updatedCostSheet.actualTotal) : 0,
+      editReason: dto.editReason || null,
+    };
+
+    await this.eventService.logAudit(
+      AuditEventType.ADMIN_OVERRIDE_EDIT,
+      id,
+      userId,
+      oldSnapshot,
+      newSnapshot,
+    );
+
+    this.invalidateMetadataCache();
+    this.invalidateCostCache();
+    return { id, success: true };
+  }
+
+  /**
+   * ADMIN OVERRIDE: Edit Cost Sheet (both predicted & actual costs) at any workflow stage
+   * without altering workflow state, recalculating totals/variances and logging to AuditLog.
+   */
+  public async adminEditCostSheet(
+    id: string,
+    dto: AdminEditCostSheetDto,
+    userId: string,
+  ): Promise<any> {
+    const txData = await this.getTransactionContext(id);
+    if (!txData.costSheet) {
+      throw new NotFoundException(`Process Cost Sheet for Indent ID '${id}' not found.`);
+    }
+
+    const costSheetId = txData.costSheet.id;
+    const [currentCostItems, currentProcessCosts, currentBroughtMaterials] = await Promise.all([
+      this.prisma.costItem.findMany({ where: { costSheetId } }),
+      this.prisma.processCost.findMany({ where: { costSheetId } }),
+      this.prisma.indentBroughtMaterial.findMany({ where: { indentId: id } }),
+    ]);
+
+    const oldSnapshot = {
+      costSheetId,
+      currentState: txData.currentState,
+      predictedTotal: Number(txData.costSheet.predictedTotal || 0),
+      actualTotal: Number(txData.costSheet.actualTotal || 0),
+      designCost: Number(txData.costSheet.designCost || 0),
+      overheadCost: Number(txData.costSheet.overheadCost || 0),
+      contingencyCost: Number(txData.costSheet.contingencyCost || 0),
+      actualDesignCost: Number(txData.costSheet.actualDesignCost || 0),
+      actualOverheadCost: Number(txData.costSheet.actualOverheadCost || 0),
+      actualContingencyCost: Number(txData.costSheet.actualContingencyCost || 0),
+      costItems: currentCostItems.map((ci) => ({
+        id: ci.id,
+        predictedRate: Number(ci.predictedRate || 0),
+        predictedQuantity: Number(ci.predictedQuantity || 0),
+        predictedAmount: Number(ci.predictedAmount || 0),
+        actualRate: Number(ci.actualRate || 0),
+        actualQuantity: Number(ci.actualQuantity || 0),
+        actualAmount: Number(ci.actualAmount || 0),
+      })),
+      processCosts: currentProcessCosts.map((pc) => ({
+        id: pc.id,
+        predictedCost: Number(pc.predictedCost || 0),
+        estimatedHours: Number(pc.estimatedHours || 0),
+        actualCost: Number(pc.actualCost || 0),
+        actualHours: Number(pc.actualHours || 0),
+      })),
+      broughtMaterials: currentBroughtMaterials.map((bm) => ({
+        id: bm.id,
+        name: bm.name,
+        quantity: Number(bm.quantity || 0),
+        amount: Number(bm.amount || 0),
+        actualAmount: Number(bm.actualAmount || 0),
+      })),
+    };
+
+    let updatedSummary: Record<string, any> = {};
+
+    await this.prisma.$transaction(async (tx) => {
+      const costItemUpdates: Promise<any>[] = [];
+      const processCostUpdates: Promise<any>[] = [];
+      const broughtMaterialUpdates: Promise<any>[] = [];
+
+      if (dto.costItems) {
+        for (const cDto of dto.costItems) {
+          const item = currentCostItems.find((i) => i.id === cDto.costItemId);
+          if (!item) continue;
+
+          const predictedRate =
+            cDto.predictedRate !== undefined
+              ? roundTo4Decimals(cDto.predictedRate)
+              : Number(item.predictedRate || 0);
+          const predictedQuantity =
+            cDto.predictedQuantity !== undefined
+              ? roundTo4Decimals(cDto.predictedQuantity)
+              : Number(item.predictedQuantity || 0);
+          const predictedAmount =
+            cDto.predictedAmount !== undefined
+              ? roundTo4Decimals(cDto.predictedAmount)
+              : cDto.predictedRate !== undefined || cDto.predictedQuantity !== undefined
+                ? roundTo4Decimals(safeMultiply(predictedRate, predictedQuantity))
+                : Number(item.predictedAmount || 0);
+
+          const actualRate =
+            cDto.actualRate !== undefined
+              ? roundTo4Decimals(cDto.actualRate)
+              : Number(item.actualRate || 0);
+          const actualQuantity =
+            cDto.actualQuantity !== undefined
+              ? roundTo4Decimals(cDto.actualQuantity)
+              : Number(item.actualQuantity || 0);
+          const actualAmount =
+            cDto.actualAmount !== undefined
+              ? roundTo4Decimals(cDto.actualAmount)
+              : cDto.actualRate !== undefined || cDto.actualQuantity !== undefined
+                ? roundTo4Decimals(safeMultiply(actualRate, actualQuantity))
+                : Number(item.actualAmount || 0);
+
+          item.predictedRate = predictedRate as any;
+          item.predictedQuantity = predictedQuantity as any;
+          item.predictedAmount = predictedAmount as any;
+          item.actualRate = actualRate as any;
+          item.actualQuantity = actualQuantity as any;
+          item.actualAmount = actualAmount as any;
+
+          costItemUpdates.push(
+            tx.costItem.update({
+              where: { id: item.id },
+              data: {
+                predictedRate,
+                predictedQuantity,
+                predictedAmount,
+                actualRate,
+                actualQuantity,
+                actualAmount,
+                remarks: cDto.remarks !== undefined ? cDto.remarks : item.remarks,
+              },
+            }),
+          );
+        }
+      }
+
+      if (dto.processCosts) {
+        for (const pDto of dto.processCosts) {
+          const pc = currentProcessCosts.find((i) => i.id === pDto.processCostId);
+          if (!pc) continue;
+
+          const predictedCost =
+            pDto.predictedCost !== undefined
+              ? roundTo4Decimals(pDto.predictedCost)
+              : Number(pc.predictedCost || 0);
+          const estimatedHours =
+            pDto.estimatedHours !== undefined
+              ? roundTo4Decimals(pDto.estimatedHours)
+              : Number(pc.estimatedHours || 0);
+          const actualCost =
+            pDto.actualCost !== undefined
+              ? roundTo4Decimals(pDto.actualCost)
+              : Number(pc.actualCost || 0);
+          const actualHours =
+            pDto.actualHours !== undefined
+              ? roundTo4Decimals(pDto.actualHours)
+              : Number(pc.actualHours || 0);
+
+          pc.predictedCost = predictedCost as any;
+          pc.estimatedHours = estimatedHours as any;
+          pc.actualCost = actualCost as any;
+          pc.actualHours = actualHours as any;
+
+          processCostUpdates.push(
+            tx.processCost.update({
+              where: { id: pc.id },
+              data: {
+                predictedCost,
+                estimatedHours,
+                actualCost,
+                actualHours,
+              },
+            }),
+          );
+        }
+      }
+
+      if (dto.broughtMaterials) {
+        for (const bmDto of dto.broughtMaterials) {
+          const bm = currentBroughtMaterials.find((i) => i.id === bmDto.broughtMaterialId);
+          if (!bm) continue;
+
+          const name = bmDto.name !== undefined ? bmDto.name : bm.name;
+          const quantity =
+            bmDto.quantity !== undefined
+              ? roundTo4Decimals(bmDto.quantity)
+              : Number(bm.quantity || 0);
+          const amount =
+            bmDto.amount !== undefined
+              ? roundTo4Decimals(bmDto.amount)
+              : Number(bm.amount || 0);
+          const actualAmount =
+            bmDto.actualAmount !== undefined
+              ? roundTo4Decimals(bmDto.actualAmount)
+              : Number(bm.actualAmount || 0);
+          const specification =
+            bmDto.specification !== undefined ? bmDto.specification : bm.specification;
+
+          bm.name = name;
+          bm.quantity = quantity as any;
+          bm.amount = amount as any;
+          bm.actualAmount = actualAmount as any;
+          bm.specification = specification;
+
+          broughtMaterialUpdates.push(
+            tx.indentBroughtMaterial.update({
+              where: { id: bm.id },
+              data: {
+                name,
+                quantity,
+                amount,
+                actualAmount,
+                specification,
+              },
+            }),
+          );
+        }
+      }
+
+      await Promise.all([...costItemUpdates, ...processCostUpdates, ...broughtMaterialUpdates]);
+
+      const designCost =
+        dto.designCost !== undefined
+          ? roundTo4Decimals(dto.designCost)
+          : roundTo4Decimals(txData.costSheet.designCost || 0);
+      const overheadCost =
+        dto.overheadCost !== undefined
+          ? roundTo4Decimals(dto.overheadCost)
+          : roundTo4Decimals(txData.costSheet.overheadCost || 0);
+      const contingencyCost =
+        dto.contingencyCost !== undefined
+          ? roundTo4Decimals(dto.contingencyCost)
+          : roundTo4Decimals(txData.costSheet.contingencyCost || 0);
+
+      const actualDesignCost =
+        dto.actualDesignCost !== undefined
+          ? roundTo4Decimals(dto.actualDesignCost)
+          : roundTo4Decimals(txData.costSheet.actualDesignCost || 0);
+      const actualOverheadCost =
+        dto.actualOverheadCost !== undefined
+          ? roundTo4Decimals(dto.actualOverheadCost)
+          : roundTo4Decimals(txData.costSheet.actualOverheadCost || 0);
+      const actualContingencyCost =
+        dto.actualContingencyCost !== undefined
+          ? roundTo4Decimals(dto.actualContingencyCost)
+          : roundTo4Decimals(txData.costSheet.actualContingencyCost || 0);
+
+      const totalMaterialPredicted = safeAdd([
+        ...currentCostItems.map((i) => Number(i.predictedAmount) || 0),
+        ...currentBroughtMaterials.map((i) => Number(i.amount) || 0),
+      ]);
+      const totalProcessPredicted = safeAdd(
+        currentProcessCosts.map((i) => Number(i.predictedCost) || 0),
+      );
+      const predictedTotal = safeAdd([
+        totalMaterialPredicted,
+        totalProcessPredicted,
+        designCost,
+        overheadCost,
+        contingencyCost,
+      ]);
+
+      const totalMaterialActual = safeAdd([
+        ...currentCostItems.map((i) => Number(i.actualAmount) || 0),
+        ...currentBroughtMaterials.map((i) => Number(i.actualAmount) || 0),
+      ]);
+      const totalProcessActual = safeAdd(
+        currentProcessCosts.map((i) => Number(i.actualCost) || 0),
+      );
+      const actualTotal = safeAdd([
+        totalMaterialActual,
+        totalProcessActual,
+        actualDesignCost,
+        actualOverheadCost,
+        actualContingencyCost,
+      ]);
+
+      const varianceAmount = safeSubtract(actualTotal, predictedTotal);
+      const variancePercentage = safeVariancePercentage(varianceAmount, predictedTotal);
+
+      await tx.costSheet.update({
+        where: { id: costSheetId },
+        data: {
+          designCost,
+          overheadCost,
+          contingencyCost,
+          predictedTotal,
+          actualDesignCost,
+          actualOverheadCost,
+          actualContingencyCost,
+          actualTotal,
+          varianceAmount,
+          variancePercentage,
+          updatedBy: userId,
+        },
+      });
+
+      updatedSummary = {
+        costSheetId,
+        currentState: txData.currentState,
+        predictedTotal,
+        actualTotal,
+        designCost,
+        overheadCost,
+        contingencyCost,
+        actualDesignCost,
+        actualOverheadCost,
+        actualContingencyCost,
+        varianceAmount,
+        variancePercentage,
+        costItems: currentCostItems.map((ci) => ({
+          id: ci.id,
+          predictedRate: Number(ci.predictedRate || 0),
+          predictedQuantity: Number(ci.predictedQuantity || 0),
+          predictedAmount: Number(ci.predictedAmount || 0),
+          actualRate: Number(ci.actualRate || 0),
+          actualQuantity: Number(ci.actualQuantity || 0),
+          actualAmount: Number(ci.actualAmount || 0),
+        })),
+        processCosts: currentProcessCosts.map((pc) => ({
+          id: pc.id,
+          predictedCost: Number(pc.predictedCost || 0),
+          estimatedHours: Number(pc.estimatedHours || 0),
+          actualCost: Number(pc.actualCost || 0),
+          actualHours: Number(pc.actualHours || 0),
+        })),
+        broughtMaterials: currentBroughtMaterials.map((bm) => ({
+          id: bm.id,
+          name: bm.name,
+          quantity: Number(bm.quantity || 0),
+          amount: Number(bm.amount || 0),
+          actualAmount: Number(bm.actualAmount || 0),
+        })),
+        editReason: dto.editReason || null,
+      };
+    });
+
+    await this.eventService.logAudit(
+      AuditEventType.ADMIN_OVERRIDE_EDIT,
+      id,
+      userId,
+      oldSnapshot,
+      updatedSummary,
+    );
+
+    this.invalidateCostCache();
+    return { id, costSheetId, success: true };
   }
 
   /**

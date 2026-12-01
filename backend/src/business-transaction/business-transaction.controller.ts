@@ -27,6 +27,7 @@ import {
 import { StoresIssueDto } from './dto/stores-issue.dto';
 import { ProductionUpdateDto } from './dto/production-update.dto';
 import { ActualCostEntryDto, FinancialClosureDto } from './dto/actual-cost-entry.dto';
+import { AdminEditCostSheetDto } from './dto/admin-edit.dto';
 import { QueryBusinessTransactionDto } from './dto/query-business-transaction.dto';
 import { CostSheetVisibilityInterceptor } from './interceptors/cost-sheet-visibility.interceptor';
 
@@ -93,6 +94,26 @@ export class BusinessTransactionController {
     @Request() req: any,
   ) {
     return this.businessTransactionService.updateDraftTransaction(id, dto, req.user.id);
+  }
+
+  @Patch(':id/admin-edit')
+  @Permissions('settings.manage')
+  async adminEditTransaction(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateBusinessTransactionDto & { editReason?: string },
+    @Request() req: any,
+  ) {
+    return this.businessTransactionService.adminEditTransaction(id, dto, req.user.id);
+  }
+
+  @Patch(':id/cost-sheet/admin-edit')
+  @Permissions('settings.manage')
+  async adminEditCostSheet(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: AdminEditCostSheetDto,
+    @Request() req: any,
+  ) {
+    return this.businessTransactionService.adminEditCostSheet(id, dto, req.user.id);
   }
 
   @Post(':id/submit')

@@ -6,11 +6,15 @@ import {
   useFinancialClose,
   useUploadAttachment,
   useDownloadAttachment,
+  useAdminEditCostSheet,
 } from '../../api/services/indents/hooks';
 import { useAuthStore } from '../../store/authStore';
 import {
   ArrowLeft,
   Save,
+  Edit,
+  X,
+  ShieldAlert,
   FileText,
   Download,
   CheckCircle,
@@ -104,7 +108,42 @@ export const CostSheetDetailsPage: React.FC = () => {
   const hasPermission = useAuthStore((s) => s.hasPermission);
   const { data: indent, isLoading } = useIndent(id || '');
   const { mutateAsync: saveActualCosts, isPending: isSaving } = useEnterActualCosts();
+  const { mutateAsync: adminEditCostSheet, isPending: isAdminSaving } = useAdminEditCostSheet();
   const { mutateAsync: financialClose, isPending: isClosing } = useFinancialClose();
+  const isAdmin = hasPermission(AppPermission.SETTINGS_MANAGE);
+  const [isAdminEditing, setIsAdminEditing] = useState(false);
+  const [adminDraft, setAdminDraft] = useState<{
+    materials: Record<
+      string,
+      { predictedQuantity: string | number; predictedRate: string | number; actualRate: string | number }
+    >;
+    processes: Record<
+      string,
+      { estimatedHours: string | number; predictedCost: string | number; actualCost: string | number }
+    >;
+    broughtMaterials: Record<
+      string,
+      { quantity: string | number; amount: string | number; actualAmount: string | number }
+    >;
+    designCost: string | number;
+    overheadCost: string | number;
+    contingencyCost: string | number;
+    actualDesignCost: string | number;
+    actualOverheadCost: string | number;
+    actualContingencyCost: string | number;
+    editReason: string;
+  }>({
+    materials: {},
+    processes: {},
+    broughtMaterials: {},
+    designCost: 0,
+    overheadCost: 0,
+    contingencyCost: 0,
+    actualDesignCost: 0,
+    actualOverheadCost: 0,
+    actualContingencyCost: 0,
+    editReason: '',
+  });
   const { mutateAsync: uploadAttachment, isPending: isUploading } = useUploadAttachment();
   const { mutateAsync: downloadAttachment } = useDownloadAttachment();
 
@@ -286,6 +325,126 @@ export const CostSheetDetailsPage: React.FC = () => {
     }
   }, [id, financialClose, show]);
 
+  const handleStartAdminEdit = useCallback(() => {
+    if (!indent?.costSheet) return;
+    const csData = indent.costSheet;
+    const materials: Record<
+      string,
+      { predictedQuantity: string | number; predictedRate: string | number; actualRate: string | number }
+    > = {};
+    const processes: Record<
+      string,
+      { estimatedHours: string | number; predictedCost: string | number; actualCost: string | number }
+    > = {};
+    const broughtMaterials: Record<
+      string,
+      { quantity: string | number; amount: string | number; actualAmount: string | number }
+    > = {};
+
+    csData.costItems?.forEach((ci, idx) => {
+      materials[ci.id] = {
+        predictedQuantity: ci.predictedQuantity ?? indent.items?.[idx]?.quantity ?? 1,
+        predictedRate: ci.predictedRate ?? 0,
+        actualRate: ci.actualRate ?? '',
+      };
+    });
+    csData.processCosts?.forEach((pc) => {
+      processes[pc.id] = {
+        estimatedHours: pc.estimatedHours ?? 0,
+        predictedCost: pc.predictedCost ?? 0,
+        actualCost: pc.actualCost ?? '',
+      };
+    });
+    indent.broughtMaterials?.forEach((bm) => {
+      broughtMaterials[bm.id] = {
+        quantity: bm.quantity ?? 1,
+        amount: bm.amount ?? 0,
+        actualAmount: bm.actualAmount ?? '',
+      };
+    });
+
+    setAdminDraft({
+      materials,
+      processes,
+      broughtMaterials,
+      designCost: csData.designCost ?? 0,
+      overheadCost: csData.overheadCost ?? 0,
+      contingencyCost: csData.contingencyCost ?? 0,
+      actualDesignCost: csData.actualDesignCost ?? 0,
+      actualOverheadCost: csData.actualOverheadCost ?? 0,
+      actualContingencyCost: csData.actualContingencyCost ?? 0,
+      editReason: '',
+    });
+    setIsAdminEditing(true);
+  }, [indent]);
+
+  const handleAdminSubmitCostSheet = useCallback(async () => {
+    if (!id || !indent?.costSheet || isExecutingRef.current) return;
+    isExecutingRef.current = true;
+    const csData = indent.costSheet;
+    const payload = {
+      costItems: (csData.costItems || []).map((ci) => {
+        const d = adminDraft.materials[ci.id];
+        const predictedQuantity = Number(d?.predictedQuantity ?? ci.predictedQuantity ?? 0);
+        const predictedRate = Number(d?.predictedRate ?? ci.predictedRate ?? 0);
+        const actualRate =
+          d?.actualRate !== '' && d?.actualRate !== undefined ? Number(d.actualRate) : Number(ci.actualRate ?? 0);
+        return {
+          costItemId: ci.id,
+          predictedQuantity,
+          predictedRate,
+          predictedAmount: predictedQuantity * predictedRate,
+          actualRate,
+          actualQuantity: predictedQuantity,
+          actualAmount: actualRate * predictedQuantity,
+        };
+      }),
+      processCosts: (csData.processCosts || []).map((pc) => {
+        const d = adminDraft.processes[pc.id];
+        return {
+          processCostId: pc.id,
+          estimatedHours: Number(d?.estimatedHours ?? pc.estimatedHours ?? 0),
+          predictedCost: Number(d?.predictedCost ?? pc.predictedCost ?? 0),
+          actualCost:
+            d?.actualCost !== '' && d?.actualCost !== undefined ? Number(d.actualCost) : Number(pc.actualCost ?? 0),
+          actualHours: Number(d?.estimatedHours ?? pc.estimatedHours ?? 0),
+        };
+      }),
+      broughtMaterials: (indent.broughtMaterials || []).map((bm) => {
+        const d = adminDraft.broughtMaterials[bm.id];
+        return {
+          broughtMaterialId: bm.id,
+          quantity: Number(d?.quantity ?? bm.quantity ?? 0),
+          amount: Number(d?.amount ?? bm.amount ?? 0),
+          actualAmount:
+            d?.actualAmount !== '' && d?.actualAmount !== undefined
+              ? Number(d.actualAmount)
+              : Number(bm.actualAmount ?? 0),
+        };
+      }),
+      designCost: Number(adminDraft.designCost || 0),
+      overheadCost: Number(adminDraft.overheadCost || 0),
+      contingencyCost: Number(adminDraft.contingencyCost || 0),
+      actualDesignCost: Number(adminDraft.actualDesignCost || 0),
+      actualOverheadCost: Number(adminDraft.actualOverheadCost || 0),
+      actualContingencyCost: Number(adminDraft.actualContingencyCost || 0),
+      editReason: adminDraft.editReason?.trim() || undefined,
+    };
+
+    try {
+      await adminEditCostSheet({ id, data: payload });
+      setIsAdminEditing(false);
+      show('success', 'Cost sheet updated by Admin and recorded in Audit Trail!');
+    } catch (err: any) {
+      show(
+        'error',
+        err?.response?.data?.message || err?.message || 'Failed to update cost sheet.',
+      );
+    } finally {
+      isExecutingRef.current = false;
+    }
+  }, [id, indent, adminDraft, adminEditCostSheet, show]);
+
   if (isLoading) {
     return (
       <div className="flex justify-center p-12">
@@ -304,11 +463,23 @@ export const CostSheetDetailsPage: React.FC = () => {
   const cs = indent.costSheet;
 
   const dynamicCostItems = (cs.costItems || []).map((item, index) => {
-    const rawRate = isEditable ? actuals.materials[item.id]?.actualRate : item.actualRate;
+    const adminItem = isAdminEditing ? adminDraft.materials[item.id] : undefined;
+    const rawRate = isAdminEditing
+      ? adminItem?.actualRate
+      : isEditable
+        ? actuals.materials[item.id]?.actualRate
+        : item.actualRate;
     const hasRate = rawRate !== undefined && rawRate !== null && rawRate !== '';
 
-    // Quantity is fixed from Design
-    const designQty = Number(item.predictedQuantity ?? indent?.items?.[index]?.quantity ?? 1);
+    const designQty = isAdminEditing
+      ? Number(adminItem?.predictedQuantity ?? item.predictedQuantity ?? 1)
+      : Number(item.predictedQuantity ?? indent?.items?.[index]?.quantity ?? 1);
+    const livePredictedRate = isAdminEditing
+      ? Number(adminItem?.predictedRate ?? item.predictedRate ?? 0)
+      : Number(item.predictedRate || 0);
+    const livePredictedAmount = isAdminEditing
+      ? designQty * livePredictedRate
+      : Number(item.predictedAmount || 0);
 
     const liveActualRate = hasRate
       ? Number(rawRate)
@@ -319,12 +490,13 @@ export const CostSheetDetailsPage: React.FC = () => {
     const hasActual = liveActualRate !== null;
     const liveActualAmount = hasActual ? liveActualRate * designQty : null;
     const liveVariance =
-      hasActual && liveActualAmount !== null
-        ? liveActualAmount - Number(item.predictedAmount || 0)
-        : null;
+      hasActual && liveActualAmount !== null ? liveActualAmount - livePredictedAmount : null;
 
     return {
       ...item,
+      predictedQuantity: designQty,
+      predictedRate: livePredictedRate,
+      predictedAmount: livePredictedAmount,
       actualRate: liveActualRate ?? undefined,
       actualQuantity: designQty,
       actualAmount: liveActualAmount ?? undefined,
@@ -334,8 +506,20 @@ export const CostSheetDetailsPage: React.FC = () => {
   });
 
   const dynamicProcessCosts = (cs.processCosts || []).map((pc) => {
-    const rawCost = isEditable ? actuals.processes[pc.id]?.actualCost : pc.actualCost;
+    const adminProc = isAdminEditing ? adminDraft.processes[pc.id] : undefined;
+    const rawCost = isAdminEditing
+      ? adminProc?.actualCost
+      : isEditable
+        ? actuals.processes[pc.id]?.actualCost
+        : pc.actualCost;
     const hasCost = rawCost !== undefined && rawCost !== null && rawCost !== '';
+
+    const livePredictedCost = isAdminEditing
+      ? Number(adminProc?.predictedCost ?? pc.predictedCost ?? 0)
+      : Number(pc.predictedCost || 0);
+    const liveEstimatedHours = isAdminEditing
+      ? Number(adminProc?.estimatedHours ?? pc.estimatedHours ?? 0)
+      : Number(pc.estimatedHours || 0);
 
     const liveActualCost = hasCost
       ? Number(rawCost)
@@ -344,23 +528,34 @@ export const CostSheetDetailsPage: React.FC = () => {
         : null;
 
     const hasActual = liveActualCost !== null;
-    const liveVariance =
-      liveActualCost !== null ? liveActualCost - Number(pc.predictedCost || 0) : null;
+    const liveVariance = liveActualCost !== null ? liveActualCost - livePredictedCost : null;
 
     return {
       ...pc,
+      predictedCost: livePredictedCost,
+      estimatedHours: liveEstimatedHours,
       actualCost: liveActualCost ?? undefined,
-      actualHours: Number(pc.estimatedHours || 0),
+      actualHours: liveEstimatedHours,
       variance: liveVariance ?? undefined,
       hasActual,
     };
   });
 
   const dynamicBroughtMaterials = (indent.broughtMaterials || []).map((item) => {
-    const rawAmount = isEditable
-      ? actuals.broughtMaterials[item.id]?.actualAmount
-      : item.actualAmount;
+    const adminBm = isAdminEditing ? adminDraft.broughtMaterials[item.id] : undefined;
+    const rawAmount = isAdminEditing
+      ? adminBm?.actualAmount
+      : isEditable
+        ? actuals.broughtMaterials[item.id]?.actualAmount
+        : item.actualAmount;
     const hasAmount = rawAmount !== undefined && rawAmount !== null && rawAmount !== '';
+
+    const liveQuantity = isAdminEditing
+      ? Number(adminBm?.quantity ?? item.quantity ?? 0)
+      : Number(item.quantity || 0);
+    const liveEstimatedAmount = isAdminEditing
+      ? Number(adminBm?.amount ?? item.amount ?? 0)
+      : Number(item.amount || 0);
 
     const liveActualAmount = hasAmount
       ? Number(rawAmount)
@@ -371,10 +566,12 @@ export const CostSheetDetailsPage: React.FC = () => {
         : null;
     const hasActual = liveActualAmount !== null;
     const liveVariance =
-      hasActual && liveActualAmount !== null ? liveActualAmount - Number(item.amount || 0) : null;
+      hasActual && liveActualAmount !== null ? liveActualAmount - liveEstimatedAmount : null;
 
     return {
       ...item,
+      quantity: liveQuantity,
+      amount: liveEstimatedAmount,
       actualAmount: liveActualAmount ?? undefined,
       variance: liveVariance ?? undefined,
       hasActual,
@@ -388,8 +585,8 @@ export const CostSheetDetailsPage: React.FC = () => {
     (cs.actualTotal !== null && cs.actualTotal !== undefined && Number(cs.actualTotal) > 0);
 
   const plannedMaterialCost =
-    (cs.costItems?.reduce((a, c) => a + (Number(c.predictedAmount) || 0), 0) || 0) +
-    (indent.broughtMaterials?.reduce((a, c) => a + (Number(c.amount) || 0), 0) || 0);
+    dynamicCostItems.reduce((a, c) => a + (Number(c.predictedAmount) || 0), 0) +
+    dynamicBroughtMaterials.reduce((a, c) => a + (Number(c.amount) || 0), 0);
 
   const actualMaterialCost =
     dynamicCostItems.reduce(
@@ -407,8 +604,10 @@ export const CostSheetDetailsPage: React.FC = () => {
     dynamicCostItems.some((i) => i.hasActual) || dynamicBroughtMaterials.some((i) => i.hasActual);
   const materialVariance = hasMaterialActuals ? actualMaterialCost - plannedMaterialCost : null;
 
-  const plannedProcessCost =
-    cs.processCosts?.reduce((a, c) => a + (Number(c.predictedCost) || 0), 0) || 0;
+  const plannedProcessCost = dynamicProcessCosts.reduce(
+    (a, c) => a + (Number(c.predictedCost) || 0),
+    0,
+  );
 
   const actualProcessCost = dynamicProcessCosts.reduce(
     (a, c) => a + (c.actualCost !== null && c.actualCost !== undefined ? Number(c.actualCost) : 0),
@@ -417,20 +616,24 @@ export const CostSheetDetailsPage: React.FC = () => {
   const hasProcessActuals = dynamicProcessCosts.some((i) => i.hasActual);
   const processVariance = hasProcessActuals ? actualProcessCost - plannedProcessCost : null;
 
-  const plannedTotal =
-    Number(cs.predictedTotal) ||
-    plannedMaterialCost +
-      plannedProcessCost +
-      Number(cs.designCost || 0) +
-      Number(cs.overheadCost || 0) +
-      Number(cs.contingencyCost || 0);
+  const liveDesignCost = isAdminEditing ? Number(adminDraft.designCost || 0) : Number(cs.designCost || 0);
+  const liveOverheadCost = isAdminEditing ? Number(adminDraft.overheadCost || 0) : Number(cs.overheadCost || 0);
+  const liveContingencyCost = isAdminEditing ? Number(adminDraft.contingencyCost || 0) : Number(cs.contingencyCost || 0);
+  const liveActualDesignCost = isAdminEditing ? Number(adminDraft.actualDesignCost || 0) : Number(cs.actualDesignCost || 0);
+  const liveActualOverheadCost = isAdminEditing ? Number(adminDraft.actualOverheadCost || 0) : Number(cs.actualOverheadCost || 0);
+  const liveActualContingencyCost = isAdminEditing ? Number(adminDraft.actualContingencyCost || 0) : Number(cs.actualContingencyCost || 0);
 
-  const actualTotal = hasAnyActuals
+  const plannedTotal = isAdminEditing
+    ? plannedMaterialCost + plannedProcessCost + liveDesignCost + liveOverheadCost + liveContingencyCost
+    : Number(cs.predictedTotal) ||
+      plannedMaterialCost + plannedProcessCost + liveDesignCost + liveOverheadCost + liveContingencyCost;
+
+  const actualTotal = hasAnyActuals || isAdminEditing
     ? actualMaterialCost +
       actualProcessCost +
-      Number(cs.actualDesignCost || 0) +
-      Number(cs.actualOverheadCost || 0) +
-      Number(cs.actualContingencyCost || 0)
+      liveActualDesignCost +
+      liveActualOverheadCost +
+      liveActualContingencyCost
     : 0;
 
   const totalVariance = hasAnyActuals ? actualTotal - plannedTotal : null;
@@ -483,7 +686,39 @@ export const CostSheetDetailsPage: React.FC = () => {
           >
             <Printer size={16} /> Print Sheet
           </Button>
-          {isEditable && (
+          {isAdmin && !isAdminEditing && (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={handleStartAdminEdit}
+              className="flex items-center gap-2"
+            >
+              <Edit size={16} /> Edit Cost Sheet
+            </Button>
+          )}
+          {isAdmin && isAdminEditing && (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setIsAdminEditing(false)}
+                disabled={isAdminSaving}
+                className="flex items-center gap-2"
+              >
+                <X size={16} /> Cancel
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={handleAdminSubmitCostSheet}
+                loading={isAdminSaving}
+                className="flex items-center gap-2"
+              >
+                <Save size={16} /> Submit Changes
+              </Button>
+            </>
+          )}
+          {!isAdminEditing && isEditable && (
             <>
               {/* BIZ-001: Save Actuals button is available in both cost-entry states */}
               <Button
@@ -523,6 +758,112 @@ export const CostSheetDetailsPage: React.FC = () => {
       >
         <SingleCostSheetPrintSheet indent={indent} />
       </UniversalPrintModal>
+
+      {isAdminEditing && (
+        <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-3">
+          <div className="flex items-start gap-3 text-amber-800 dark:text-amber-300 text-sm">
+            <ShieldAlert size={18} className="mt-0.5 shrink-0" />
+            <div>
+              <p className="font-semibold">Admin Override Cost Sheet Edit Mode</p>
+              <p className="text-xs opacity-90">
+                Editing all planned &amp; actual costs in stage{' '}
+                <strong>{indent.currentState?.replace(/_/g, ' ')}</strong>. Changes will become the
+                final cost sheet data and be logged in the Audit Trail.
+              </p>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
+            <div>
+              <label className="text-[11px] font-medium text-text-secondary">
+                Planned Design Cost (₹)
+              </label>
+              <Input
+                type="number"
+                step="0.01"
+                className="h-8 text-sm mt-1"
+                value={adminDraft.designCost}
+                onChange={(e) => setAdminDraft((p) => ({ ...p, designCost: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-medium text-text-secondary">
+                Planned Overhead Cost (₹)
+              </label>
+              <Input
+                type="number"
+                step="0.01"
+                className="h-8 text-sm mt-1"
+                value={adminDraft.overheadCost}
+                onChange={(e) => setAdminDraft((p) => ({ ...p, overheadCost: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-medium text-text-secondary">
+                Planned Contingency Cost (₹)
+              </label>
+              <Input
+                type="number"
+                step="0.01"
+                className="h-8 text-sm mt-1"
+                value={adminDraft.contingencyCost}
+                onChange={(e) => setAdminDraft((p) => ({ ...p, contingencyCost: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-medium text-text-secondary">
+                Actual Design Cost (₹)
+              </label>
+              <Input
+                type="number"
+                step="0.01"
+                className="h-8 text-sm mt-1"
+                value={adminDraft.actualDesignCost}
+                onChange={(e) => setAdminDraft((p) => ({ ...p, actualDesignCost: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-medium text-text-secondary">
+                Actual Overhead Cost (₹)
+              </label>
+              <Input
+                type="number"
+                step="0.01"
+                className="h-8 text-sm mt-1"
+                value={adminDraft.actualOverheadCost}
+                onChange={(e) =>
+                  setAdminDraft((p) => ({ ...p, actualOverheadCost: e.target.value }))
+                }
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-medium text-text-secondary">
+                Actual Contingency Cost (₹)
+              </label>
+              <Input
+                type="number"
+                step="0.01"
+                className="h-8 text-sm mt-1"
+                value={adminDraft.actualContingencyCost}
+                onChange={(e) =>
+                  setAdminDraft((p) => ({ ...p, actualContingencyCost: e.target.value }))
+                }
+              />
+            </div>
+          </div>
+          <div>
+            <label className="text-[11px] font-medium text-text-secondary">
+              Audit Trail Edit Reason (optional)
+            </label>
+            <Input
+              type="text"
+              className="h-8 text-sm mt-1"
+              placeholder="Reason for admin cost sheet edit..."
+              value={adminDraft.editReason}
+              onChange={(e) => setAdminDraft((p) => ({ ...p, editReason: e.target.value }))}
+            />
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <FinancialSummaryWidget costSheet={dynamicCostSheet} />
@@ -614,14 +955,93 @@ export const CostSheetDetailsPage: React.FC = () => {
                     </td>
                     <td className="py-3 px-4 text-text-secondary">{parsed.size || '—'}</td>
                     <td className="py-3 px-4 font-semibold text-text-primary">
-                      {item.predictedQuantity}
+                      {isAdminEditing ? (
+                        <Input
+                          type="number"
+                          step="0.01"
+                          className="w-24 text-sm h-8"
+                          value={adminDraft.materials[item.id]?.predictedQuantity ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setAdminDraft((prev) => ({
+                              ...prev,
+                              materials: {
+                                ...prev.materials,
+                                [item.id]: {
+                                  ...(prev.materials[item.id] || {
+                                    predictedQuantity: '',
+                                    predictedRate: item.predictedRate,
+                                    actualRate: item.actualRate ?? '',
+                                  }),
+                                  predictedQuantity: val,
+                                },
+                              },
+                            }));
+                          }}
+                        />
+                      ) : (
+                        item.predictedQuantity
+                      )}
                     </td>
-                    <td className="py-3 px-4">Rs.{item.predictedRate}</td>
+                    <td className="py-3 px-4">
+                      {isAdminEditing ? (
+                        <Input
+                          type="number"
+                          step="0.01"
+                          className="w-28 text-sm h-8"
+                          value={adminDraft.materials[item.id]?.predictedRate ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setAdminDraft((prev) => ({
+                              ...prev,
+                              materials: {
+                                ...prev.materials,
+                                [item.id]: {
+                                  ...(prev.materials[item.id] || {
+                                    predictedQuantity: item.predictedQuantity,
+                                    predictedRate: '',
+                                    actualRate: item.actualRate ?? '',
+                                  }),
+                                  predictedRate: val,
+                                },
+                              },
+                            }));
+                          }}
+                        />
+                      ) : (
+                        `Rs.${item.predictedRate}`
+                      )}
+                    </td>
                     <td className="py-3 px-4">
                       Rs.{Number(item.predictedAmount).toLocaleString()}
                     </td>
                     <td className="py-2 px-4 bg-surface-elevated/20">
-                      {isEditable ? (
+                      {isAdminEditing ? (
+                        <Input
+                          type="number"
+                          step="0.01"
+                          className="w-32 text-sm h-8"
+                          placeholder="Enter actual rate..."
+                          value={adminDraft.materials[item.id]?.actualRate ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setAdminDraft((prev) => ({
+                              ...prev,
+                              materials: {
+                                ...prev.materials,
+                                [item.id]: {
+                                  ...(prev.materials[item.id] || {
+                                    predictedQuantity: item.predictedQuantity,
+                                    predictedRate: item.predictedRate,
+                                    actualRate: '',
+                                  }),
+                                  actualRate: val,
+                                },
+                              },
+                            }));
+                          }}
+                        />
+                      ) : isEditable ? (
                         <Input
                           type="number"
                           step="0.01"
@@ -701,10 +1121,91 @@ export const CostSheetDetailsPage: React.FC = () => {
                     <td className="py-3 px-4 font-medium text-text-primary">
                       {item.process?.processName || `Process #${item.processId}`}
                     </td>
-                    <td className="py-3 px-4">{item.estimatedHours} hrs</td>
-                    <td className="py-3 px-4">Rs.{Number(item.predictedCost).toLocaleString()}</td>
+                    <td className="py-3 px-4">
+                      {isAdminEditing ? (
+                        <Input
+                          type="number"
+                          step="0.01"
+                          className="w-24 text-sm h-8"
+                          value={adminDraft.processes[item.id]?.estimatedHours ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setAdminDraft((prev) => ({
+                              ...prev,
+                              processes: {
+                                ...prev.processes,
+                                [item.id]: {
+                                  ...(prev.processes[item.id] || {
+                                    estimatedHours: '',
+                                    predictedCost: item.predictedCost,
+                                    actualCost: item.actualCost ?? '',
+                                  }),
+                                  estimatedHours: val,
+                                },
+                              },
+                            }));
+                          }}
+                        />
+                      ) : (
+                        `${item.estimatedHours} hrs`
+                      )}
+                    </td>
+                    <td className="py-3 px-4">
+                      {isAdminEditing ? (
+                        <Input
+                          type="number"
+                          step="0.01"
+                          className="w-32 text-sm h-8"
+                          value={adminDraft.processes[item.id]?.predictedCost ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setAdminDraft((prev) => ({
+                              ...prev,
+                              processes: {
+                                ...prev.processes,
+                                [item.id]: {
+                                  ...(prev.processes[item.id] || {
+                                    estimatedHours: item.estimatedHours,
+                                    predictedCost: '',
+                                    actualCost: item.actualCost ?? '',
+                                  }),
+                                  predictedCost: val,
+                                },
+                              },
+                            }));
+                          }}
+                        />
+                      ) : (
+                        `Rs.${Number(item.predictedCost).toLocaleString()}`
+                      )}
+                    </td>
                     <td className="py-2 px-4 bg-surface-elevated/20">
-                      {isEditable ? (
+                      {isAdminEditing ? (
+                        <Input
+                          type="number"
+                          step="0.01"
+                          className="w-36 text-sm h-8"
+                          placeholder="Enter actual cost..."
+                          value={adminDraft.processes[item.id]?.actualCost ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setAdminDraft((prev) => ({
+                              ...prev,
+                              processes: {
+                                ...prev.processes,
+                                [item.id]: {
+                                  ...(prev.processes[item.id] || {
+                                    estimatedHours: item.estimatedHours,
+                                    predictedCost: item.predictedCost,
+                                    actualCost: '',
+                                  }),
+                                  actualCost: val,
+                                },
+                              },
+                            }));
+                          }}
+                        />
+                      ) : isEditable ? (
                         <Input
                           type="number"
                           step="0.01"
@@ -779,12 +1280,91 @@ export const CostSheetDetailsPage: React.FC = () => {
                     >
                       <td className="py-3 px-4 font-medium text-text-primary">{item.name}</td>
                       <td className="py-3 px-4">{item.specification || '—'}</td>
-                      <td className="py-3 px-4">{item.quantity}</td>
                       <td className="py-3 px-4">
-                        Rs.{(Number(item.amount) || 0).toLocaleString()}
+                        {isAdminEditing ? (
+                          <Input
+                            type="number"
+                            step="0.01"
+                            className="w-24 text-sm h-8"
+                            value={adminDraft.broughtMaterials[item.id]?.quantity ?? ''}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setAdminDraft((prev) => ({
+                                ...prev,
+                                broughtMaterials: {
+                                  ...prev.broughtMaterials,
+                                  [item.id]: {
+                                    ...(prev.broughtMaterials[item.id] || {
+                                      quantity: '',
+                                      amount: item.amount ?? 0,
+                                      actualAmount: item.actualAmount ?? '',
+                                    }),
+                                    quantity: val,
+                                  },
+                                },
+                              }));
+                            }}
+                          />
+                        ) : (
+                          item.quantity
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        {isAdminEditing ? (
+                          <Input
+                            type="number"
+                            step="0.01"
+                            className="w-32 text-sm h-8"
+                            value={adminDraft.broughtMaterials[item.id]?.amount ?? ''}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setAdminDraft((prev) => ({
+                                ...prev,
+                                broughtMaterials: {
+                                  ...prev.broughtMaterials,
+                                  [item.id]: {
+                                    ...(prev.broughtMaterials[item.id] || {
+                                      quantity: item.quantity,
+                                      amount: '',
+                                      actualAmount: item.actualAmount ?? '',
+                                    }),
+                                    amount: val,
+                                  },
+                                },
+                              }));
+                            }}
+                          />
+                        ) : (
+                          `Rs.${(Number(item.amount) || 0).toLocaleString()}`
+                        )}
                       </td>
                       <td className="py-2 px-4 bg-surface-elevated/20">
-                        {isEditable ? (
+                        {isAdminEditing ? (
+                          <Input
+                            type="number"
+                            step="0.01"
+                            className="w-32 text-sm h-8"
+                            placeholder="—"
+                            value={adminDraft.broughtMaterials[item.id]?.actualAmount ?? ''}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setAdminDraft((prev) => ({
+                                ...prev,
+                                broughtMaterials: {
+                                  ...prev.broughtMaterials,
+                                  [item.id]: {
+                                    ...(prev.broughtMaterials[item.id] || {
+                                      quantity: item.quantity,
+                                      amount: item.amount ?? 0,
+                                      actualAmount: '',
+                                    }),
+                                    actualAmount: val,
+                                  },
+                                },
+                              }));
+                            }}
+                          />
+                        ) : isEditable ? (
                           <Input
                             type="number"
                             className="w-32 text-sm h-8"

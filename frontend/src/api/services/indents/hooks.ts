@@ -63,6 +63,35 @@ export function useUpdateIndent() {
   });
 }
 
+export function useAdminEditIndent() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      payload,
+    }: {
+      id: string;
+      payload: UpdateIndentPayload & { editReason?: string };
+    }) => indentService.adminEditIndent(id, payload),
+    onSuccess: (_data, variables) => {
+      invalidateIndent(queryClient, variables.id);
+      queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useAdminEditCostSheet() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, data }: { id: string; data: Record<string, unknown> }) =>
+      indentService.adminEditCostSheet(id, data),
+    onSuccess: (_data, variables) => {
+      invalidateIndent(queryClient, variables.id);
+      queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
 export function useSubmitIndent() {
   const queryClient = useQueryClient();
   return useMutation({

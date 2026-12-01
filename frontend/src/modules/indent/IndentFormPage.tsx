@@ -5,11 +5,18 @@ import { useProcesses } from '../../api/services/processes/hooks';
 import { useMaterials } from '../../api/services/materials/hooks';
 import { useProducts } from '../../api/services/products/hooks';
 import { useVendors } from '../../api/services/vendors/hooks';
-import { useIndent, useCreateIndent, useUpdateIndent } from '../../api/services/indents/hooks';
+import {
+  useIndent,
+  useCreateIndent,
+  useUpdateIndent,
+  useAdminEditIndent,
+} from '../../api/services/indents/hooks';
 import { IndentForm } from './components/IndentForm';
-import { ArrowLeft } from 'lucide-react';
+import { ArrowLeft, ShieldAlert } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { useToasts } from '../../components/ui/toast';
+import { useAuthStore } from '../../store/authStore';
+import { AppPermission } from '../../constants/permissions';
 
 export const IndentFormPage: React.FC = () => {
   const { id } = useParams();
@@ -27,10 +34,17 @@ export const IndentFormPage: React.FC = () => {
   useVendors({ page: 1, limit: 1000 });
   const { mutate: createIndent, isPending: isCreating } = useCreateIndent();
   const { mutate: updateIndent, isPending: isUpdating } = useUpdateIndent();
+  const { mutate: adminEditIndent, isPending: isAdminUpdating } = useAdminEditIndent();
+  const hasPermission = useAuthStore((s) => s.hasPermission);
+  const isAdmin = hasPermission(AppPermission.SETTINGS_MANAGE);
+  const isAdminOverrideEdit = Boolean(
+    isEdit && isAdmin && indent && indent.currentState !== 'DRAFT',
+  );
 
   const handleSubmit = (data: { indent: any; costSheet: any }) => {
     if (isEdit && id) {
-      updateIndent(
+      const mutateFn = isAdminOverrideEdit ? adminEditIndent : updateIndent;
+      mutateFn(
         { id, payload: data },
         {
           onSuccess: () => {
@@ -97,7 +111,7 @@ export const IndentFormPage: React.FC = () => {
     return <div className="flex justify-center p-12">Loading indent...</div>;
   }
 
-  if (isEdit && indent && indent.currentState !== 'DRAFT') {
+  if (isEdit && indent && indent.currentState !== 'DRAFT' && !isAdmin) {
     return (
       <div className="bg-surface-card rounded-xl p-8 border border-border-default text-center space-y-4 max-w-lg mx-auto mt-12">
         <h2 className="text-xl font-bold text-text-primary">Indent Is Locked</h2>
@@ -131,10 +145,24 @@ export const IndentFormPage: React.FC = () => {
         </div>
       </div>
 
+      {isAdminOverrideEdit && (
+        <div className="flex items-start gap-3 p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-300 text-sm">
+          <ShieldAlert size={18} className="mt-0.5 shrink-0" />
+          <div>
+            <p className="font-semibold">Admin Override Edit Mode</p>
+            <p className="text-xs opacity-90">
+              You are editing an indent in stage{' '}
+              <strong>{indent?.currentState?.replace(/_/g, ' ')}</strong>. All changes will be
+              saved without altering the workflow stage and recorded in the Audit Trail.
+            </p>
+          </div>
+        </div>
+      )}
+
       <IndentForm
         initialData={indent}
         onSubmit={handleSubmit}
-        isLoading={isCreating || isUpdating}
+        isLoading={isCreating || isUpdating || isAdminUpdating}
       />
     </div>
   );

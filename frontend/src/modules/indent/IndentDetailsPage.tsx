@@ -45,6 +45,10 @@ export const IndentDetailsPage: React.FC = () => {
 
   const isEditable = React.useMemo(() => {
     if (!indent) return false;
+    // Admin can edit at any workflow stage
+    if (hasPermission(AppPermission.SETTINGS_MANAGE)) {
+      return true;
+    }
     // Design team can ONLY edit while the indent is in DRAFT stage
     if (indent.currentState === 'DRAFT') {
       const access = getWorkflowAccess('DRAFT', user);
